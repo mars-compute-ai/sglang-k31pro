@@ -290,8 +290,8 @@ class MoonVision3dPatchEmbed(nn.Module):
         grid_thw_list: Optional[Sequence[Sequence[int]]] = None,
         position_embeddings: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # MIOpen can overflow grid_size for some patch shapes. Prefer AITER's
-        # Triton convolution on AMD, with an equivalent linear fallback.
+        # Kernel == stride == patch, so the conv is a linear map; cuDNN finds no
+        # engine on a nearly full device and MIOpen overflows grid_size.
         if _use_aiter:
             x = aiter_conv2d(
                 x,
@@ -301,10 +301,8 @@ class MoonVision3dPatchEmbed(nn.Module):
                 padding=(0, 0),
                 dilation=(1, 1),
             ).view(x.size(0), -1)
-        elif _is_hip:
-            x = F.linear(x.flatten(1), self.proj.weight.flatten(1), self.proj.bias)
         else:
-            x = self.proj(x).view(x.size(0), -1)
+            x = F.linear(x.flatten(1), self.proj.weight.flatten(1), self.proj.bias)
         return self.pos_emb(
             x,
             grid_thws,
