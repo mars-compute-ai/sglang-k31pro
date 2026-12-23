@@ -22,6 +22,7 @@ from sglang.srt.function_call.kimik3_format import (
     strip_partial_marker_suffix,
     strip_response_wrappers,
 )
+from sglang.srt.function_call.kimik3_json_prefix import JsonPrefixScanner
 from sglang.srt.function_call.kimik3_structural_tag import (
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
@@ -40,6 +41,11 @@ _ARG_RE = re.compile(
     re.DOTALL,
 )
 _ATTR_RE = re.compile(r'(?P<k>\w+)="(?P<v>[^"]*)"')
+# Object and array arguments stream as the model writes them, once this many characters of the value
+# are a valid JSON prefix; a shorter value is still decoded whole, so a short malformed value keeps the
+# non-streaming string fallback. Arbitrary; no evidence this is the right threshold.
+_STREAM_JSON_AFTER_CHARS = 256
+_STREAMED_JSON_TYPES = ("object", "array")
 
 
 def _unescape_attr(value: str) -> str:
@@ -80,6 +86,9 @@ class KimiK3Detector(BaseFormatDetector):
         self._argument_type = None
         self._argument_value = ""
         self._argument_count = 0
+        self._json_scanner: JsonPrefixScanner | None = None
+        self._json_emitted = 0  # characters of _argument_value already sent
+        self._call_broken = False  # an argument sent in part turned out not to be JSON
         self.incomplete_tool_call_indices: set[int] = set()
 
     def has_tool_call(self, text: str) -> bool:
@@ -209,6 +218,9 @@ class KimiK3Detector(BaseFormatDetector):
             self._argument_type = None
             self._argument_value = ""
             self._argument_count = 0
+            self._json_scanner = None
+            self._json_emitted = 0
+            self._call_broken = False
             return StreamingParseResult()
 
     def _stream_calls(self) -> list[ToolCallItem]:
@@ -219,6 +231,8 @@ class KimiK3Detector(BaseFormatDetector):
         call_close = "<|close|>call<|sep|>"
 
         def emit(fragment: str, source: str, name: str | None = None):
+            if self._call_broken and name is None:
+                return
             if fragment or name:
                 self.streamed_args_for_tool[self.current_tool_id] += fragment
                 calls.append(
@@ -246,22 +260,19 @@ class KimiK3Detector(BaseFormatDetector):
                     emit(json.dumps(value, ensure_ascii=False)[1:-1], value)
                 else:
                     self._argument_value += value
+                    if self._json_scanner is not None:
+                        self._stream_json_prefix(emit)
                 if end < 0:
                     break
                 if self._argument_type == "string":
                     emit('"', argument_close)
                 else:
-                    try:
-                        value = json.loads(self._argument_value)
-                    except json.JSONDecodeError:
-                        value = self._argument_value
-                    emit(
-                        json.dumps(value, ensure_ascii=False),
-                        self._argument_value + argument_close,
-                    )
+                    self._finish_json_argument(emit, argument_close)
                 self._tool_pos += len(argument_close)
                 self._argument_type = None
                 self._argument_value = ""
+                self._json_scanner = None
+                self._json_emitted = 0
                 continue
 
             # Whitespace between XTML elements is not part of any argument.
@@ -269,11 +280,15 @@ class KimiK3Detector(BaseFormatDetector):
             self._tool_pos += len(remaining) - len(stripped)
             remaining = stripped
             if self._in_call and remaining.startswith(call_close):
-                emit("}", call_close)
-                self.prev_tool_call_arr[self.current_tool_id]["arguments"] = json.loads(
-                    self.streamed_args_for_tool[self.current_tool_id]
-                )
-                self.incomplete_tool_call_indices.discard(self.current_tool_id)
+                if self._call_broken:
+                    # Its arguments are not JSON, so the call stays incomplete, like a truncated one.
+                    self._call_broken = False
+                else:
+                    emit("}", call_close)
+                    self.prev_tool_call_arr[self.current_tool_id]["arguments"] = (
+                        json.loads(self.streamed_args_for_tool[self.current_tool_id])
+                    )
+                    self.incomplete_tool_call_indices.discard(self.current_tool_id)
                 self._in_call = False
                 self._tool_pos += len(call_close)
                 continue
@@ -309,10 +324,46 @@ class KimiK3Detector(BaseFormatDetector):
                 self._argument_type = attrs.get("type", "string")
                 if self._argument_type == "string":
                     prefix += '"'
+                elif self._argument_type in _STREAMED_JSON_TYPES:
+                    self._json_scanner = JsonPrefixScanner()
                 emit(prefix, header[0])
                 self._argument_count += 1
             self._tool_pos += header.end()
         return calls
+
+    def _stream_json_prefix(self, emit) -> None:
+        """Sends the part of an object or array argument that is still a valid JSON prefix."""
+        self._json_scanner.feed(self._argument_value[self._json_scanner.accepted :])
+        accepted = self._json_scanner.accepted
+        if self._json_emitted == 0 and accepted < _STREAM_JSON_AFTER_CHARS:
+            return
+        if accepted > self._json_emitted:
+            fragment = self._argument_value[self._json_emitted : accepted]
+            emit(fragment, fragment)
+            self._json_emitted = accepted
+
+    def _finish_json_argument(self, emit, argument_close: str) -> None:
+        """Ends a non-string argument at its closing marker."""
+        raw = self._argument_value
+        try:
+            value = json.loads(raw)
+            valid = True
+        except json.JSONDecodeError:
+            value, valid = raw, False
+        if self._json_emitted == 0:
+            # Nothing sent yet: decode it whole, with the non-streaming string fallback.
+            emit(json.dumps(value, ensure_ascii=False), raw + argument_close)
+        elif valid:
+            emit(raw[self._json_emitted :], raw[self._json_emitted :] + argument_close)
+        else:
+            logger.warning(
+                "Kimi K3 %s argument is not JSON after %d of its %d characters were streamed; "
+                "the call stays incomplete",
+                self._argument_type,
+                self._json_emitted,
+                len(raw),
+            )
+            self._call_broken = True
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         open_idx = self._buffer.find(self.bot_token)
